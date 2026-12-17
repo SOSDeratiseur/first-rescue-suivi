@@ -65,6 +65,16 @@ function certInfo(type, titre) {
 const isRecyclage = (type) => (type || "").toLowerCase().includes("recyclage");
 const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const norm = (s) => (s || "").trim().toLowerCase();
+/* Employés (personnes uniques) d'une entreprise */
+const employeesOf = (participants, company) => {
+  const map = new Map();
+  participants.filter((p) => norm(p.entreprise) === norm(company)).forEach((p) => {
+    const key = norm(p.prenom) + "|" + norm(p.nom);
+    const prev = map.get(key);
+    if (!prev || (p.date_obtention || "") > (prev.date_obtention || "")) map.set(key, { ...p, key });
+  });
+  return [...map.values()].sort((a, b) => a.nom.localeCompare(b.nom));
+};
 /* "Prénom Nom" -> { prenom, nom } (premier mot = prénom) */
 const parseNames = (text) => text.split(/\n|;/).map((l) => l.trim().replace(/\s+/g, " ")).filter(Boolean).map((l) => {
   const i = l.indexOf(" ");
@@ -315,18 +325,19 @@ function AdminSpace({ sessions, participants, companies, courses, settings, relo
           <span className="text-2xl">›</span>
         </button>
         <div className="flex gap-1 overflow-x-auto py-4 -mx-1 px-1">
-          {[["dashboard", "Vue d'ensemble"], ["sessions", "Sessions"], ["participants", "Stagiaires"], ["cours", "Cours"], ["settings", "Réglages"]].map(([id, label]) => (
+          {[["dashboard", "Vue d'ensemble"], ["entreprises", "Entreprises"], ["sessions", "Sessions"], ["participants", "Stagiaires"], ["cours", "Cours"], ["settings", "Réglages"]].map(([id, label]) => (
             <button key={id} onClick={() => setTab(id)} className="px-3.5 py-2 rounded-lg text-sm font-semibold whitespace-nowrap"
               style={tab === id ? { background: "#14171F", color: "#fff" } : { background: "#fff", color: "#6B6B63", border: "1px solid #E4E1D8" }}>{label}</button>
           ))}
         </div>
         {tab === "dashboard" && <Dashboard sessions={sessions} participants={participants} />}
         {tab === "sessions" && <SessionsTab sessions={sessions} participants={participants} reload={reload} onPrintMany={onPrintMany} onAddPeople={(s) => setQuick({ session: s })} />}
+        {tab === "entreprises" && <CompaniesTab sessions={sessions} participants={participants} companies={companies} reload={reload} onPrintMany={onPrintMany} onNewTraining={(c) => setQuick({ company: c })} />}
         {tab === "participants" && <ParticipantsTab sessions={sessions} participants={participants} companies={companies} settings={settings} reload={reload} onPrint={onPrint} />}
         {tab === "cours" && <CoursTab courses={courses} reload={reload} />}
         {tab === "settings" && <SettingsTab settings={settings} companies={companies} reload={reload} />}
       </div>
-      {quick && <QuickSessionForm session={quick.session} sessions={sessions} participants={participants} companies={companies} settings={settings} reload={reload} onPrintMany={onPrintMany} onClose={() => setQuick(null)} />}
+      {quick && <QuickSessionForm session={quick.session} company={quick.company} sessions={sessions} participants={participants} companies={companies} settings={settings} reload={reload} onPrintMany={onPrintMany} onClose={() => setQuick(null)} />}
     </div>
   );
 }
@@ -548,9 +559,132 @@ function ParticipantForm({ initial, sessions, onCancel, onSubmit, defaultValidit
   );
 }
 
+/* ================= ENTREPRISES ================= */
+function CompaniesTab({ sessions, participants, companies, reload, onPrintMany, onNewTraining }) {
+  const [openId, setOpenId] = useState(null);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [names, setNames] = useState("");
+  const [busy, setBusy] = useState(false);
+  const open = companies.find((c) => c.id === openId);
+
+  const create = async (e) => {
+    e.preventDefault();
+    const n = newName.trim(); if (!n) return;
+    const ex = companies.find((c) => norm(c.nom) === norm(n));
+    if (ex) { setOpenId(ex.id); setCreating(false); setNewName(""); return; }
+    const row = await insertRow("companies", { nom: n, code: genCode(6) });
+    setCreating(false); setNewName(""); await reload(); if (row) setOpenId(row.id);
+  };
+  const addEmployees = async () => {
+    const list = parseNames(names); if (!list.length || !open) return;
+    setBusy(true);
+    const existing = employeesOf(participants, open.nom);
+    for (const p of list) {
+      if (existing.find((e) => norm(e.prenom) === norm(p.prenom) && norm(e.nom) === norm(p.nom))) continue;
+      await insertRow("participants", { prenom: p.prenom, nom: p.nom, entreprise: open.nom, email: "", telephone: "", session_id: null, statut_brevet: "en_attente", date_obtention: null, duree_validite_mois: 12, date_echeance: null, numero_brevet: null, code_acces: genCode(6), acces_cours: true });
+    }
+    setBusy(false); setAdding(false); setNames(""); reload();
+  };
+  const removeEmployee = async (e) => {
+    const recs = participants.filter((p) => norm(p.entreprise) === norm(open.nom) && norm(p.prenom) === norm(e.prenom) && norm(p.nom) === norm(e.nom));
+    if (!confirm(`Retirer ${e.prenom} ${e.nom} de ${open.nom} ?`)) return;
+    for (const r of recs) await deleteRow("participants", r.id);
+    reload();
+  };
+
+  if (open) {
+    const emps = employeesOf(participants, open.nom);
+    const printable = emps.filter((e) => e.statut_brevet === "obtenu");
+    return (
+      <div className="pb-10">
+        <button onClick={() => setOpenId(null)} className="text-xs mb-3" style={{ color: "#6B6B63" }}>← Toutes les entreprises</button>
+        <div className="flex items-start justify-between gap-2 mb-4 flex-wrap">
+          <div>
+            <h2 className="font-extrabold text-xl" style={{ color: "#14171F" }}>🏢 {open.nom}</h2>
+            <button onClick={async () => { await copyText(buildClientLink("entreprise", open.nom, open.code)); alert("Lien de suivi copié pour l'entreprise."); }} className="mono text-[11px] mt-1 border rounded px-1.5 py-0.5" style={{ color: "#D7263D" }}>🔗 lien client · code {open.code}</button>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2 mb-4">
+          <button onClick={() => setAdding(true)} className="rounded-xl py-3 text-sm font-bold border" style={{ borderColor: "#14171F", color: "#14171F", background: "#fff" }}>+ Ajouter des employés</button>
+          <button onClick={() => onNewTraining(open.nom)} className="rounded-xl py-3 text-sm font-bold" style={{ background: "#D7263D", color: "#fff" }}>+ Nouvelle formation</button>
+        </div>
+        {printable.length > 0 && <button onClick={() => onPrintMany(printable)} className="w-full rounded-xl py-2.5 text-sm font-semibold mb-4" style={{ background: "#14171F", color: "#fff" }}>🖨 Imprimer les {printable.length} certificat{printable.length > 1 ? "s" : ""} valides</button>}
+        {emps.length === 0 && <EmptyState text="Aucun employé. Ajoutez-les avec « + Ajouter des employés »." />}
+        <div className="space-y-2">
+          {emps.map((e) => {
+            const st = statusFor(e);
+            const sess = sessions.find((s) => s.id === e.session_id);
+            return (
+              <div key={e.key} className="rounded-xl bg-white border px-4 py-3 flex items-center justify-between gap-2" style={{ borderColor: "#E4E1D8" }}>
+                <div className="min-w-0">
+                  <p className="font-semibold text-sm" style={{ color: "#14171F" }}>{e.prenom} {e.nom}</p>
+                  <p className="text-xs" style={{ color: "#6B6B63" }}>{e.statut_brevet === "en_attente" && !e.session_id ? "Pas encore formé" : `${sess ? (sess.titre || sess.type) : "—"}${e.date_echeance ? ` · échéance ${fmtDate(e.date_echeance)}` : ""}`}</p>
+                  <div className="mt-1.5"><Badge tone={st.tone}>{e.statut_brevet === "en_attente" && !e.session_id ? "À former" : st.label}</Badge></div>
+                </div>
+                <div className="flex gap-1 shrink-0">
+                  {e.statut_brevet === "obtenu" && <button onClick={() => onPrintMany([e])} className="p-2 rounded-lg hover:bg-gray-50"><Icon>🖨</Icon></button>}
+                  <button onClick={() => removeEmployee(e)} className="p-2 rounded-lg hover:bg-gray-50"><Icon color="#D7263D">🗑</Icon></button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        {adding && (
+          <Modal onClose={() => setAdding(false)} title={`Employés · ${open.nom}`}>
+            <Field label="Un par ligne, « Prénom Nom »">
+              <textarea autoFocus value={names} onChange={(e) => setNames(e.target.value)} rows={7} className="input" placeholder={"Marie Dubois\nJean-Pierre Van Damme"} />
+            </Field>
+            <p className="text-[11px] mt-2" style={{ color: "#B3B0A6" }}>{parseNames(names).length} personne(s). Les noms déjà présents sont ignorés.</p>
+            <div className="flex gap-2 pt-3">
+              <button type="button" onClick={() => setAdding(false)} className="flex-1 rounded-lg py-2.5 text-sm font-semibold" style={{ background: "#F1F1EE", color: "#6B6B63" }}>Annuler</button>
+              <button type="button" disabled={busy} onClick={addEmployees} className="flex-1 rounded-lg py-2.5 text-sm font-semibold" style={{ background: "#D7263D", color: "#fff" }}>{busy ? "Ajout…" : "Ajouter"}</button>
+            </div>
+          </Modal>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="pb-10">
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="font-bold text-lg" style={{ color: "#14171F" }}>Entreprises</h2>
+        <button onClick={() => setCreating(true)} className="text-sm font-semibold px-3 py-2 rounded-lg" style={{ background: "#D7263D", color: "#fff" }}>+ Nouvelle entreprise</button>
+      </div>
+      {companies.length === 0 && <EmptyState text="Aucune entreprise pour le moment." />}
+      <div className="space-y-2">
+        {[...companies].sort((a, b) => a.nom.localeCompare(b.nom)).map((c) => {
+          const emps = employeesOf(participants, c.nom);
+          const late = emps.filter((e) => ["late", "soon"].includes(statusFor(e).tone)).length;
+          return (
+            <button key={c.id} onClick={() => setOpenId(c.id)} className="w-full text-left rounded-xl bg-white border px-4 py-3.5 flex items-center justify-between" style={{ borderColor: "#E4E1D8" }}>
+              <div>
+                <p className="font-semibold text-sm" style={{ color: "#14171F" }}>🏢 {c.nom}</p>
+                <p className="text-xs mt-0.5" style={{ color: "#6B6B63" }}>{emps.length} employé{emps.length > 1 ? "s" : ""}{late ? ` · ${late} à renouveler` : ""}</p>
+              </div>
+              <span style={{ color: "#B3B0A6" }}>›</span>
+            </button>
+          );
+        })}
+      </div>
+      {creating && (
+        <Modal onClose={() => setCreating(false)} title="Nouvelle entreprise">
+          <form onSubmit={create} className="space-y-3">
+            <Field label="Nom de l'entreprise"><input autoFocus required value={newName} onChange={(e) => setNewName(e.target.value)} className="input" /></Field>
+            <ModalActions onCancel={() => setCreating(false)} submitLabel="Créer" />
+          </form>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 /* ================= NOUVELLE FORMATION (saisie groupée) ================= */
-function QuickSessionForm({ session, sessions, participants, companies, settings, reload, onPrintMany, onClose }) {
-  const [entreprise, setEntreprise] = useState(session?.entreprise || "");
+function QuickSessionForm({ session, company, sessions, participants, companies, settings, reload, onPrintMany, onClose }) {
+  const [entreprise, setEntreprise] = useState(session?.entreprise || company || "");
+  const [picked, setPicked] = useState({});
   const [type, setType] = useState(session?.type || SESSION_TYPES[0]);
   const [date, setDate] = useState(session?.date || todayISO());
   const [lieu, setLieu] = useState(session?.lieu || "");
@@ -558,7 +692,9 @@ function QuickSessionForm({ session, sessions, participants, companies, settings
   const [failed, setFailed] = useState({});
   const [saving, setSaving] = useState(false);
   const [done, setDone] = useState(null);
-  const people = parseNames(names);
+  const companyName = (session?.entreprise || entreprise || "").trim();
+  const employees = companyName ? employeesOf(participants, companyName) : [];
+  const people = [...employees.filter((e) => picked[e.key]).map((e) => ({ prenom: e.prenom, nom: e.nom })), ...parseNames(names)];
   const validity = Number(settings.default_validity_months) || 12;
   const locked = !!session;
 
@@ -585,8 +721,8 @@ function QuickSessionForm({ session, sessions, participants, companies, settings
       for (let i = 0; i < people.length; i++) {
         const person = people[i];
         const ok = !failed[i];
-        const existing = participants.find((p) => norm(p.prenom) === norm(person.prenom) && norm(p.nom) === norm(person.nom) && norm(p.entreprise) === norm(ent));
-        if (!ok && existing) continue; // on ne touche pas au dossier existant d'un échec
+        const existing = [...participants].sort((x, y) => (y.date_obtention || "").localeCompare(x.date_obtention || "")).find((p) => norm(p.prenom) === norm(person.prenom) && norm(p.nom) === norm(person.nom) && norm(p.entreprise) === norm(ent));
+        if (!ok && existing && existing.statut_brevet === "obtenu") continue; // on ne touche pas au dossier existant d'un échec
         const numero = ok ? (existing && existing.numero_brevet && isRecyclage(sType) ? existing.numero_brevet : nextNum()) : null;
         const record = {
           prenom: person.prenom, nom: person.nom, entreprise: ent || null, session_id: sess.id,
@@ -624,10 +760,14 @@ function QuickSessionForm({ session, sessions, participants, companies, settings
           </div>
         ) : (
           <>
+            {company ? (
+              <div className="rounded-xl px-3 py-2.5 text-sm font-semibold" style={{ background: "#F1F1EE", color: "#14171F" }}>🏢 {company}</div>
+            ) : (
             <Field label="Entreprise (laisser vide si particuliers)">
               <input list="companies-list" value={entreprise} onChange={(e) => setEntreprise(e.target.value)} className="input" placeholder="Ex. Boulangerie Dupont" />
               <datalist id="companies-list">{companies.map((c) => <option key={c.id} value={c.nom} />)}</datalist>
             </Field>
+            )}
             <Field label="Formation"><select value={type} onChange={(e) => setType(e.target.value)} className="input">{SESSION_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}</select></Field>
             <div className="grid grid-cols-2 gap-3">
               <Field label="Date"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="input" /></Field>
@@ -635,12 +775,26 @@ function QuickSessionForm({ session, sessions, participants, companies, settings
             </div>
           </>
         )}
-        <Field label="Stagiaires : un par ligne, « Prénom Nom »">
+        {employees.length > 0 && (
+          <div className="rounded-xl border" style={{ borderColor: "#E4E1D8" }}>
+            <div className="flex items-center justify-between px-3 py-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: "#6B6B63" }}>Employés de l'entreprise · cochez les participants</span>
+              <button type="button" onClick={() => { const all = employees.every((e) => picked[e.key]); const n = {}; if (!all) employees.forEach((e) => { n[e.key] = true; }); setPicked(n); setFailed({}); }} className="text-[11px] font-semibold" style={{ color: "#D7263D" }}>{employees.every((e) => picked[e.key]) ? "Tout décocher" : "Tout cocher"}</button>
+            </div>
+            {employees.map((e) => (
+              <label key={e.key} className="flex items-center gap-3 px-3 py-2 text-sm border-t" style={{ borderColor: "#E4E1D8" }}>
+                <input type="checkbox" checked={!!picked[e.key]} onChange={() => { setPicked({ ...picked, [e.key]: !picked[e.key] }); setFailed({}); }} style={{ width: 18, height: 18, accentColor: "#14171F" }} />
+                <span style={{ color: "#14171F" }}>{e.prenom} <strong>{e.nom}</strong></span>
+              </label>
+            ))}
+          </div>
+        )}
+        <Field label={employees.length > 0 ? "Nouveaux stagiaires (optionnel) : un par ligne, « Prénom Nom »" : "Stagiaires : un par ligne, « Prénom Nom »"}>
           <textarea value={names} onChange={(e) => { setNames(e.target.value); setFailed({}); }} rows={6} className="input" style={{ resize: "vertical" }} placeholder={"Marie Dubois\nJean-Pierre Van Damme\nAhmed El Amrani"} />
         </Field>
         {people.length > 0 && (
           <div className="rounded-xl border divide-y" style={{ borderColor: "#E4E1D8" }}>
-            <p className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wide" style={{ color: "#6B6B63" }}>{people.length} stagiaire{people.length > 1 ? "s" : ""} · décochez ceux qui n'ont pas réussi</p>
+            <p className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wide" style={{ color: "#6B6B63" }}>Résultat · {people.length} stagiaire{people.length > 1 ? "s" : ""} · décochez ceux qui n'ont pas réussi</p>
             {people.map((p, i) => (
               <label key={i} className="flex items-center gap-3 px-3 py-2 text-sm" style={{ borderColor: "#E4E1D8" }}>
                 <input type="checkbox" checked={!failed[i]} onChange={() => setFailed({ ...failed, [i]: !failed[i] })} style={{ width: 18, height: 18, accentColor: "#1E8E5A" }} />
